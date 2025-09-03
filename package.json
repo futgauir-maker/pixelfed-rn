@@ -10,11 +10,19 @@
     "ios": "expo run:ios",
     "web": "expo start --web",
     "test": "jest --watchAll",
+    "test:central": "jest --testPathPattern=central",
+    "test:integration": "jest --testPathPattern=integration",
     "lint": "biome check --write ./src",
     "check": "npm run check:ts && npm run check:lint",
     "check:ts": "tsc",
     "check:lint": "biome check ./src",
-    "postinstall": "patch-package"
+    "postinstall": "patch-package",
+    "aws:validate": "node scripts/validate-aws-config.js",
+    "aws:deploy:dev": "aws cloudformation deploy --template-file aws/template.yaml --stack-name pixelfed-central-dev --parameter-overrides Environment=development",
+    "aws:deploy:prod": "aws cloudformation deploy --template-file aws/template.yaml --stack-name pixelfed-central-prod --parameter-overrides Environment=production",
+    "migration:backup": "node scripts/backup-local-data.js",
+    "migration:migrate": "node scripts/migrate-to-central.js",
+    "migration:verify": "node scripts/verify-migration.js"
   },
   "jest": {
     "preset": "jest-expo"

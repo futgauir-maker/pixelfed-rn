@@ -1,6 +1,8 @@
 import { Alert } from 'react-native'
 import { Storage } from './state/cache'
 import { compareSemver } from './utils'
+import centralApiService from './services/aws-central-api'
+import { CENTRAL_API_ENDPOINTS } from './config/aws-config'
 
 export function objectToForm(obj: { [key: string | number]: any }) {
   let form = new FormData()
@@ -16,19 +18,22 @@ export async function postForm(
   token?: string,
   contentType?: string
 ) {
-  // Send a POST request with data formatted with FormData returning JSON
-  let headers: { [key: string]: string } = {}
-
-  if (token) headers['Authorization'] = `Bearer ${token}`
-  if (contentType) headers['Content-Type'] = contentType
-
-  const resp = await fetch(url, {
+  // استخدام الخدمة المركزية لرفع البيانات
+  const response = await centralApiService.request({
+    endpoint: url,
     method: 'POST',
-    body: data ? objectToForm(data) : undefined,
-    headers,
+    data: data ? objectToForm(data) : undefined,
+    headers: contentType ? { 'Content-Type': contentType } : {},
+    requiresAuth: !!token
   })
 
-  return resp
+  // إنشاء استجابة متوافقة مع Response API
+  return {
+    ok: response.success,
+    status: response.success ? 200 : 500,
+    json: async () => response.data || response.error,
+    text: async () => JSON.stringify(response.data || response.error),
+  } as Response
 }
 
 export async function postJson(
@@ -37,50 +42,53 @@ export async function postJson(
   token?: string,
   customHeaders?: { [key: string]: string }
 ) {
-  // Send a POST request with data formatted with FormData returning JSON
-  let headers: { [key: string]: string } = customHeaders ? customHeaders : {}
-
-  if (token) {
-    headers['Authorization'] = `Bearer ${token}`
+  // استخدام الخدمة المركزية لإرسال JSON
+  const headers = {
+    'Accept': 'application/json',
+    'Content-Type': 'application/json',
+    ...customHeaders
   }
 
-  headers['Accept'] = 'application/json'
-  headers['Content-Type'] = 'application/json'
-
-  const resp = await fetch(url, {
+  const response = await centralApiService.request({
+    endpoint: url,
     method: 'POST',
-    body: JSON.stringify(data),
+    data,
     headers,
+    requiresAuth: !!token
   })
 
-  return resp
+  return {
+    ok: response.success,
+    status: response.success ? 200 : 500,
+    json: async () => response.data || response.error,
+    text: async () => JSON.stringify(response.data || response.error),
+  } as Response
 }
 
 export async function post(url: string, token?: string) {
-  const resp = await fetch(url, {
+  const response = await centralApiService.request({
+    endpoint: url,
     method: 'POST',
-    headers: token ? { Authorization: `Bearer ${token}` } : {},
+    requiresAuth: !!token
   })
 
-  return resp
+  return {
+    ok: response.success,
+    status: response.success ? 200 : 500,
+    json: async () => response.data || response.error,
+    text: async () => JSON.stringify(response.data || response.error),
+  } as Response
 }
 
 export async function get(url: string, token?: string, data?: any) {
-  let completeURL
-  if (data) {
-    let params = new URLSearchParams(data)
-    completeURL = `${url}?${params.toString()}`
-  } else {
-    completeURL = url
-  }
+  const response = await centralApiService.get(url, data)
 
-  const resp = await fetch(completeURL, {
-    method: 'GET',
-    redirect: 'follow',
-    headers: token ? { Authorization: `Bearer ${token}` } : {},
-  })
-
-  return resp
+  return {
+    ok: response.success,
+    status: response.success ? 200 : 500,
+    json: async () => response.data || response.error,
+    text: async () => JSON.stringify(response.data || response.error),
+  } as Response
 }
 
 export async function getJSON(
@@ -89,81 +97,58 @@ export async function getJSON(
   data?: any,
   customHeaders?: { [key: string]: string }
 ) {
-  let completeURL
-  if (data) {
-    let params = new URLSearchParams(data)
-    completeURL = `${url}?${params.toString()}`
-  } else {
-    completeURL = url
+  const response = await centralApiService.get(url, data)
+  
+  if (!response.success) {
+    throw new Error(response.error?.message || 'Request failed')
   }
-
-  let reqHeaders: HeadersInit = token ? { Authorization: `Bearer ${token}` } : {}
-
-  if (customHeaders) {
-    reqHeaders = { ...reqHeaders, ...customHeaders }
-  }
-
-  const resp = await fetch(completeURL, {
-    method: 'GET',
-    redirect: 'follow',
-    headers: reqHeaders,
-  })
-
-  return resp.json()
+  
+  return response.data
 }
 
-export function getJsonWithTimeout(
+export async function getJsonWithTimeout(
   url: string,
   token?: string,
   data?: any,
   customHeaders?: { [key: string]: string },
   timeout = 5000
 ): Promise<Response> {
-  let completeURL
-  if (data) {
-    let params = new URLSearchParams(data)
-    completeURL = `${url}?${params.toString()}`
-  } else {
-    completeURL = url
-  }
+  const response = await centralApiService.request({
+    endpoint: url,
+    method: 'GET',
+    data,
+    headers: customHeaders,
+    timeout,
+    requiresAuth: !!token
+  })
 
-  let reqHeaders: HeadersInit = token ? { Authorization: `Bearer ${token}` } : {}
-
-  if (customHeaders) {
-    reqHeaders = { ...reqHeaders, ...customHeaders }
-  }
-
-  return Promise.race([
-    fetch(completeURL, {
-      method: 'GET',
-      redirect: 'follow',
-      headers: reqHeaders,
-    }),
-    new Promise<Response>((_, reject) => {
-      setTimeout(() => {
-        reject(new Error(`Request for ${url} timed out after ${timeout} milliseconds`))
-      }, timeout)
-    }),
-  ])
+  return {
+    ok: response.success,
+    status: response.success ? 200 : 500,
+    json: async () => response.data || response.error,
+    text: async () => JSON.stringify(response.data || response.error),
+  } as Response
 }
 
 export async function loginPreflightCheck(server: string) {
-  let url = 'https://' + server + '/api/nodeinfo/2.0.json'
-
+  // في النظام المركزي، سنتحقق من الخادم عبر الخدمة المركزية
   try {
-    let res = await getJsonWithTimeout(url, undefined, false, undefined, 5000)
-    let json = await res.json()
-    if (!json) {
+    const response = await centralApiService.get(CENTRAL_API_ENDPOINTS.SERVERS.STATUS, {
+      server: server
+    })
+
+    if (!response.success) {
       Alert.alert('Error', 'This server is not compatible or is unavailable.')
       return false
     }
 
-    if (!json.software || !json.software.name || !json.software.version) {
+    const serverInfo = response.data
+    if (!serverInfo || !serverInfo.software) {
       Alert.alert('Error', 'Cannot reach server. Invalid software')
       return false
     }
 
-    const validVersion = compareSemver(json.software.version, '0.12.3')
+    const validVersion = compareSemver(serverInfo.software.version, '0.12.3')
     if (validVersion === -1) {
       Alert.alert(
         'Error',
@@ -172,35 +157,39 @@ export async function loginPreflightCheck(server: string) {
       return false
     }
 
-    if (json.software.name != 'pixelfed') {
+    if (serverInfo.software.name !== 'pixelfed') {
       Alert.alert(
         'Error',
         'Invalid server type, this app is only compatible with Pixelfed'
       )
       return false
     }
+
+    return true
   } catch (_e) {
     Alert.alert('Error', 'This server is not compatible or is unavailable.')
     return false
   }
-
-  return true
 }
 
 export async function verifyCredentials(domain: string, token: string) {
-  const resp = await get(
-    `https://${domain}/api/v1/accounts/verify_credentials?_pe=1`,
-    token
-  )
-
-  return resp.json()
+  // استخدام الخدمة المركزية للتحقق من الهوية
+  const response = await centralApiService.verifyToken()
+  
+  if (!response.success) {
+    throw new Error(response.error?.message || 'Verification failed')
+  }
+  
+  return response.data
 }
 
 export async function queryApi(endpoint: string, params = null) {
-  let server = Storage.getString('app.instance')
-  let token = Storage.getString('app.token')
-
-  let url = `https://${server}/${endpoint}`
-
-  return await getJSON(url, token, params)
+  // استخدام الخدمة المركزية لجميع استعلامات API
+  const response = await centralApiService.get(endpoint, params)
+  
+  if (!response.success) {
+    throw new Error(response.error?.message || 'API query failed')
+  }
+  
+  return response.data
 }

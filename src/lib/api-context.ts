@@ -1,5 +1,6 @@
 import { Storage } from 'src/state/cache'
 import { randomKey } from './randomKey'
+import centralApiService, { CentralApiResponse } from 'src/services/aws-central-api'
 
 type ApiRequestOptions = {
   idempotency?: true
@@ -15,25 +16,22 @@ export function setGlobalLogoutFunction(logoutFn: () => void) {
 
 export class ApiContext {
   constructor(
-    public readonly instanceHostName: string,
-    public readonly token: string
+    public readonly instanceHostName: string = 'central',
+    public readonly token: string = ''
   ) {
-    if (instanceHostName.length === 0) {
-      throw new Error('failed to create ApiContext: instance host name missing')
-    }
-    if (token.length === 0) {
-      throw new Error('failed to create ApiContext: token missing')
-    }
+    // في النظام المركزي، لا نحتاج إلى instanceHostName أو token محددين
+    // سيتم إدارة كل شيء عبر الخدمة المركزية
   }
 
   private handleUnauthorized() {
     // Clear credentials cache since we got unauthorized
     Storage.delete('app.credentials_verified_at')
+    Storage.delete('central.token')
+    Storage.delete('central.user')
 
     // Trigger logout if available
     if (globalLogoutFunction) {
       globalLogoutFunction()
-    } else {
     }
   }
 
@@ -42,58 +40,65 @@ export class ApiContext {
     fetch_options: RequestInit,
     options?: ApiRequestOptions
   ): Promise<Response> {
-    const url = new URL(`${path}`, `https://${this.instanceHostName}`)
-
-    if (options?.searchParams) {
-      let { searchParams } = options
-      for (const key in searchParams) {
-        if (Object.hasOwn(searchParams, key)) {
-          url.searchParams.append(key, String(searchParams[key]))
-        }
-      }
-    }
-
-    fetch_options.headers = {
-      ...fetch_options.headers,
-      Accept: 'application/json',
-      Authorization: `Bearer ${this.token}`,
-      ...(options?.idempotency ? { 'Idempotency-Key': randomKey(40) } : {}),
-    }
-
-    let response = await fetch(url, fetch_options)
-
-    // Handle unauthorized responses (401 or 403)
-    if (response.status === 401 || response.status === 403) {
-      this.handleUnauthorized()
-      throw new Error('Authentication failed - user has been logged out')
-    }
-
-    if (!response.ok) {
-      let errorResponse
+    // استخدام الخدمة المركزية بدلاً من الاتصال المباشر
+    const method = (fetch_options.method || 'GET') as 'GET' | 'POST' | 'PUT' | 'DELETE'
+    let data: any = undefined
+    
+    if (fetch_options.body) {
       try {
-        errorResponse = await response.json()
-        if (
-          !errorResponse.error_code &&
-          (typeof errorResponse.error === 'undefined' || errorResponse.error.length === 0)
-        ) {
-          throw new Error(
-            `Request failed with status ${response.status}, but error field is empty`
-          )
-        }
-      } catch (_error) {
-        throw new Error(
-          `API Request Failed with status ${response.status} without error message`
-        )
+        data = JSON.parse(fetch_options.body as string)
+      } catch {
+        data = fetch_options.body
       }
-      if (errorResponse.error_code) {
-        throw new Error(
-          `API Request Failed: ${errorResponse.error_code}: ${errorResponse.msg}`
-        )
-      }
-      throw new Error(`API Request Failed: ${errorResponse.error}`)
     }
 
-    return response
+    // إضافة معاملات البحث إلى البيانات للطلبات GET
+    if (method === 'GET' && options?.searchParams) {
+      data = { ...data, ...options.searchParams }
+    }
+
+    try {
+      const response = await centralApiService.request({
+        endpoint: path,
+        method,
+        data,
+        headers: fetch_options.headers as Record<string, string>,
+        requiresAuth: true
+      })
+
+      if (!response.success) {
+        if (response.error?.code === 'AUTH_001') {
+          this.handleUnauthorized()
+          throw new Error('Authentication failed - user has been logged out')
+        }
+        throw new Error(response.error?.message || 'API request failed')
+      }
+
+      // إنشاء استجابة متوافقة مع Response API
+      const mockResponse = {
+        ok: true,
+        status: 200,
+        statusText: 'OK',
+        json: async () => response.data,
+        text: async () => JSON.stringify(response.data),
+        headers: new Headers(),
+      } as Response
+
+      return mockResponse
+
+    } catch (error) {
+      // إنشاء استجابة خطأ متوافقة
+      const errorResponse = {
+        ok: false,
+        status: 500,
+        statusText: 'Internal Server Error',
+        json: async () => ({ error: error instanceof Error ? error.message : 'Unknown error' }),
+        text: async () => JSON.stringify({ error: error instanceof Error ? error.message : 'Unknown error' }),
+        headers: new Headers(),
+      } as Response
+
+      return errorResponse
+    }
   }
 
   /** request in json data and gets back json data */
@@ -103,41 +108,44 @@ export class ApiContext {
     data = {},
     searchParams: ApiRequestOptions['searchParams'] = {}
   ) {
-    return await (
-      await this.request(
-        path,
-        {
-          method,
-          body: JSON.stringify(data),
-          headers: { 'Content-Type': 'application/json' },
-        },
-        { searchParams }
-      )
-    ).json()
+    // استخدام الخدمة المركزية مباشرة
+    const response = await centralApiService.request({
+      endpoint: path,
+      method,
+      data: method === 'GET' ? { ...data, ...searchParams } : data,
+      requiresAuth: true
+    })
+
+    if (!response.success) {
+      if (response.error?.code === 'AUTH_001') {
+        this.handleUnauthorized()
+        throw new Error('Authentication failed - user has been logged out')
+      }
+      throw new Error(response.error?.message || 'API request failed')
+    }
+
+    return response.data
   }
 
   async get(url: string, searchParams: ApiRequestOptions['searchParams'] = {}) {
-    const response = await this.request(
-      url,
-      {
-        method: 'GET',
-        headers: {
-          'Content-Type': 'application/json',
-        },
-      },
-      { searchParams }
-    )
-    return await response.json()
+    const response = await centralApiService.get(url, searchParams)
+    
+    if (!response.success) {
+      if (response.error?.code === 'AUTH_001') {
+        this.handleUnauthorized()
+        throw new Error('Authentication failed - user has been logged out')
+      }
+      throw new Error(response.error?.message || 'API request failed')
+    }
+
+    return response.data
   }
 }
 
 export function ContextFromStorage(): ApiContext {
-  const instance = Storage.getString('app.instance')
-  const token = Storage.getString('app.token')
-  if (!instance || !token) {
-    throw new Error('api token or instance undefined')
-  }
-  return new ApiContext(instance, token)
+  // في النظام المركزي، لا نحتاج للتحقق من instance أو token محددين
+  // الخدمة المركزية ستتولى إدارة المصادقة
+  return new ApiContext()
 }
 // For debugging
 ;(global as any).API = ContextFromStorage
